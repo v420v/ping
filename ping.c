@@ -1,17 +1,21 @@
 #include <arpa/inet.h>
 #include <errno.h>
-#include <linux/rtnetlink.h>
-#include <stdarg.h>
+#include <net/ethernet.h>
+#include <net/if.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <time.h>
 #include <unistd.h>
-#include <net/if.h>
-#include <sys/ioctl.h>
-#include <net/ethernet.h>
 #include <linux/if_packet.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 
 #define ARP_TABLE_SIZE 64
 #define ARP_RECEIVE_TIMEOUT 10
@@ -39,6 +43,45 @@ typedef struct {
 typedef struct {
     arp_entry entries[ARP_TABLE_SIZE];
 } arp_table;
+
+struct ip_header {
+    uint8_t  ihl_v;   /* version 4, ihl 5 -> 0x45 */
+    uint8_t  tos;
+    uint16_t tot_len;
+    uint16_t id;
+    uint16_t frag_off;
+    uint8_t  ttl;
+    uint8_t  protocol;
+    uint16_t check;
+    uint32_t saddr;
+    uint32_t daddr;
+} __attribute__((packed));
+
+struct icmp_echo {
+    uint8_t  type;    /* 8=request, 0=reply */
+    uint8_t  code;
+    uint16_t check;
+    uint16_t id;
+    uint16_t seq;
+} __attribute__((packed));
+
+#define ICMP_ECHO_REQUEST  8
+#define ICMP_ECHO_REPLY    0
+
+#define ETHERNET_HEADER_SIZE 14
+#define ARP_HEADER_SIZE 28
+#define ARP_REQUEST_BUFFER_SIZE (ETHERNET_HEADER_SIZE + ARP_HEADER_SIZE)
+
+#define ARP_RECEIVE_BUFFER_SIZE 1500 // Maximum Ethernet frame size (MTU Maximum Transmission Unit)
+
+#define ICMP_ECHO_PAYLOAD_LEN 0
+#define ICMP_PKT_LEN          (8 + ICMP_ECHO_PAYLOAD_LEN)
+#define IP_HDR_LEN            20
+#define ETH_HDR_LEN           14
+
+#define ICMP_ECHO_RECV_TIMEOUT_SEC 1
+
+#define ICMP_RECEIVE_BUFFER_SIZE 1500 // Maximum Ethernet frame size (MTU Maximum Transmission Unit)
 
 void arp_add(arp_table *t, uint32_t ip, uint8_t mac[6]) {
     for (int i = 0; i < ARP_TABLE_SIZE; i++) {
@@ -186,9 +229,20 @@ uint32_t get_ip(int sock, const char *ifname) {
     return ipaddr->sin_addr.s_addr;
 }
 
-#define ETHERNET_HEADER_SIZE 14
-#define ARP_HEADER_SIZE 28
-#define ARP_REQUEST_BUFFER_SIZE (ETHERNET_HEADER_SIZE + ARP_HEADER_SIZE)
+// checksum calculation for IP/ICMP
+static uint16_t in_cksum(const void *buf, size_t len) {
+    const uint16_t *p = (const uint16_t *)buf;
+    uint32_t sum = 0;
+    while (len > 1) {
+        sum += *p++;
+        len -= 2;
+    }
+    if (len)
+        sum += *(const uint8_t *)p;
+    while (sum >> 16)
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    return (uint16_t)~sum;
+}
 
 int send_arp_request(int sock, const char *ifname, uint8_t src_mac[6], uint32_t src_ip, uint32_t target_ip) {
     uint8_t buffer[ARP_REQUEST_BUFFER_SIZE] = {0};
@@ -225,8 +279,6 @@ int send_arp_request(int sock, const char *ifname, uint8_t src_mac[6], uint32_t 
     return 0;
 }
 
-#define ARP_RECEIVE_BUFFER_SIZE 1500 // Maximum Ethernet frame size (MTU Maximum Transmission Unit)
-
 int receive_arp(int sock, arp_table *table, uint32_t target_ip) {
     uint8_t buf[ARP_RECEIVE_BUFFER_SIZE] = {0};
 
@@ -245,20 +297,24 @@ int receive_arp(int sock, arp_table *table, uint32_t target_ip) {
             perror("recv");
             return -1;
         }
-        if (len < (ETHERNET_HEADER_SIZE + ARP_HEADER_SIZE))
+        if (len < (ETHERNET_HEADER_SIZE + ARP_HEADER_SIZE)) {
             continue;
+        }
 
         struct ether_header *eth = (struct ether_header *)buf;
-        if (ntohs(eth->ether_type) != ETH_P_ARP)
+        if (ntohs(eth->ether_type) != ETH_P_ARP) {
             continue;
+        }
 
         struct arp_packet *arp = (struct arp_packet *)(buf + ETHERNET_HEADER_SIZE);
 
-        if (ntohs(arp->oper) != 2)
+        if (ntohs(arp->oper) != 2) {
             continue;
+        }
 
-        if (arp->spa != target_ip)
+        if (arp->spa != target_ip) {
             continue;
+        }
 
         arp_add(table, arp->spa, arp->sha);
 
@@ -272,7 +328,108 @@ int receive_arp(int sock, arp_table *table, uint32_t target_ip) {
     return 0;
 }
 
-int main() {
+static volatile sig_atomic_t ping_running = 1;
+
+static void on_sigint(int sig) {
+    (void)sig;
+    ping_running = 0;
+}
+
+// send ICMP echo request to gateway IP
+static int send_icmp_echo_to_ip(int sock, const char *ifname, const uint8_t src_mac[6], const uint8_t dst_mac[6], uint32_t src_ip, uint32_t dst_ip, uint16_t seq) {
+    uint8_t frame[ETHER_HDR_LEN + IP_HDR_LEN + ICMP_PKT_LEN];
+    struct ether_header *eth = (struct ether_header *)frame;
+    struct ip_header *ip = (struct ip_header *)(frame + ETHER_HDR_LEN);
+    struct icmp_echo *icmp = (struct icmp_echo *)(frame + ETHER_HDR_LEN + IP_HDR_LEN);
+
+    memset(frame, 0, sizeof(frame));
+
+    memcpy(eth->ether_dhost, dst_mac, 6);
+    memcpy(eth->ether_shost, src_mac, 6);
+    eth->ether_type = htons(ETH_P_IP);
+
+    ip->ihl_v = 0x45;
+    ip->tos = 0;
+    ip->tot_len = htons(IP_HDR_LEN + ICMP_PKT_LEN);
+    ip->id = htons(1);
+    ip->frag_off = 0;
+    ip->ttl = 64;
+    ip->protocol = IPPROTO_ICMP;
+    ip->check = 0;
+    ip->saddr = src_ip;
+    ip->daddr = dst_ip;
+    ip->check = in_cksum(ip, IP_HDR_LEN);
+
+    icmp->type = ICMP_ECHO_REQUEST;
+    icmp->code = 0;
+    icmp->check = 0;
+    icmp->id = htons(1);
+    icmp->seq = htons(seq);
+    icmp->check = in_cksum(icmp, ICMP_PKT_LEN);
+
+    struct sockaddr_ll addr = {0};
+    addr.sll_family = AF_PACKET;
+    addr.sll_ifindex = if_nametoindex(ifname);
+    addr.sll_halen = ETH_ALEN;
+    memcpy(addr.sll_addr, dst_mac, 6);
+
+    if (sendto(sock, frame, sizeof(frame), 0, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("sendto(ICMP)");
+        return -1;
+    }
+    return 0;
+}
+
+// receive ICMP echo reply from target IP
+// return: 1=success, 0=timeout, -1=error
+static int recv_icmp_echo_reply(int sock, uint32_t my_ip, int timeout_sec, uint16_t *out_seq, uint8_t *out_ttl) {
+    uint8_t buf[ICMP_RECEIVE_BUFFER_SIZE] = {0};
+    struct timeval tv = {
+        .tv_sec = timeout_sec,
+        .tv_usec = 0
+    };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    while (1) {
+        ssize_t len = recv(sock, buf, ICMP_RECEIVE_BUFFER_SIZE, 0);
+        if (len < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return 0;
+            }
+            perror("recv(ICMP)");
+            return -1;
+        }
+        if ((size_t)len < ETH_HDR_LEN + IP_HDR_LEN + 8) {
+            continue;
+        }
+        struct ip_header *ip = (struct ip_header *)(buf + ETH_HDR_LEN);
+        if (ip->protocol != IPPROTO_ICMP) {
+            continue;
+        }
+        if (ip->daddr != my_ip) {
+            continue;
+        }
+        struct icmp_echo *icmp = (struct icmp_echo *)(buf + ETH_HDR_LEN + IP_HDR_LEN);
+        if (icmp->type != ICMP_ECHO_REPLY || icmp->code != 0) {
+            continue;
+        }
+
+        if (out_seq) {
+            *out_seq = ntohs(icmp->seq);
+        }
+        if (out_ttl) {
+            *out_ttl = ip->ttl;
+        }
+        return 1;
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "Usage: %s <target_ip>\n", argv[0]);
+        return 1;
+    }
+
     // get default route (gateway + interface)
     struct in_addr gw = {};
     char iface[IFNAMSIZ] = {0};
@@ -318,6 +475,98 @@ int main() {
         close(sock);
         return 1;
     }
+
+    // send ICMP echo request to target IP
+    uint8_t gw_mac[6] = {0};
+    if (!arp_lookup(&table, target_ip, gw_mac)) {
+        fprintf(stderr, "Gateway MAC not in ARP table\n");
+        close(sock);
+        return 1;
+    }
+
+    int pkt_sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IP));
+    if (pkt_sock < 0) {
+        perror("socket(ETH_P_IP)");
+        close(sock);
+        return 1;
+    }
+
+    uint32_t dst_ip = inet_addr(argv[1]);
+    if (dst_ip == INADDR_NONE) {
+        fprintf(stderr, "Invalid target IP: %s\n", argv[1]);
+        close(sock);
+        return 1;
+    }
+
+    struct in_addr dst_ina;
+    dst_ina.s_addr = dst_ip;
+    const char *dst_str = inet_ntoa(dst_ina);
+
+    log_with_timestamp("PING %s: 1 sec interval, Ctrl+C to stop", dst_str);
+
+    ping_running = 1;
+    signal(SIGINT, on_sigint);
+
+    unsigned int n_sent = 0, n_received = 0;
+    uint16_t seq = 1;
+
+    while (ping_running) {
+        struct timeval t0, t1;
+        gettimeofday(&t0, NULL);
+
+        if (send_icmp_echo_to_ip(pkt_sock, iface, mac, gw_mac, my_ip, dst_ip, seq) != 0) {
+            fprintf(stderr, "send error\n");
+            break;
+        }
+        n_sent++;
+
+        uint16_t rseq = 0;
+        uint8_t ttl = 0;
+        int ret = recv_icmp_echo_reply(pkt_sock, my_ip, ICMP_ECHO_RECV_TIMEOUT_SEC, &rseq, &ttl);
+        gettimeofday(&t1, NULL);
+
+        double rtt_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_usec - t0.tv_usec) / 1000.0;
+
+        if (ret == 1) {
+            n_received++;
+            log_with_timestamp("64 bytes from %s: seq=%u ttl=%u time=%.1f ms", dst_str, (unsigned)rseq, (unsigned)ttl, rtt_ms);
+        } else if (ret == 0) {
+            log_with_timestamp("Request timeout for seq %u", (unsigned)seq);
+        }
+
+        // wait for 1 second before sending the next packet
+        while (ping_running) {
+            struct timeval t2;
+            gettimeofday(&t2, NULL);
+            double elapsed = (t2.tv_sec - t0.tv_sec) + (t2.tv_usec - t0.tv_usec) / 1000000.0;
+            if (elapsed >= 1.0) {
+                break;
+            }
+            double remain_sec = 1.0 - elapsed;
+            if (remain_sec > 0.2) {
+                remain_sec = 0.2;
+            }
+            long nsec = (long)(remain_sec * 1e9);
+            if (nsec > 999999999L) {
+                nsec = 999999999L;
+            }
+            struct timespec ts = {.tv_sec = 0, .tv_nsec = nsec};
+            nanosleep(&ts, NULL);
+        }
+        seq++;
+    }
+
+    close(pkt_sock);
+
+    // packet loss statistics
+    printf("\n--- %s ping statistics ---\n", dst_str);
+    printf("%u packets transmitted, %u received, ", n_sent, n_received);
+    if (n_sent == 0)
+        printf("0%% packet loss\n");
+    else
+        printf("%.0f%% packet loss\n", (n_sent - n_received) * 100.0 / n_sent);
+
+    close(sock);
 
     return 0;
 }
