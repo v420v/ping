@@ -69,6 +69,12 @@ struct icmp_echo {
 
 #define ICMP_ECHO_REQUEST  8
 #define ICMP_ECHO_REPLY    0
+#define ICMP_DEST_UNREACH  3
+#define ICMP_FRAG_NEEDED   4
+
+#define IP_DF  0x4000
+#define IP_MF  0x2000
+#define IP_OFFMASK 0x1FFF
 
 #define ETHERNET_HEADER_SIZE 14
 #define ARP_HEADER_SIZE 28
@@ -83,7 +89,24 @@ struct icmp_echo {
 
 #define ICMP_ECHO_RECV_TIMEOUT_SEC 1
 
-#define ICMP_RECEIVE_BUFFER_SIZE 1500 // Maximum Ethernet frame size (MTU Maximum Transmission Unit)
+#define ICMP_RECEIVE_BUFFER_SIZE 1500
+#define IP_MTU_DEFAULT 1500
+#define REASSEMBLY_TIMEOUT_SEC 60
+#define REASSEMBLY_MAX_ENTRIES 8
+#define REASSEMBLY_BUF_SIZE 65536
+
+typedef struct {
+    uint16_t id;
+    uint32_t src_ip;
+    uint32_t dst_ip;
+    time_t created_at;
+    int ip_hdr_len;
+    uint32_t total_len;
+    uint8_t buf[REASSEMBLY_BUF_SIZE];
+    unsigned char received[REASSEMBLY_BUF_SIZE / 8 / 8];
+} reassembly_entry_t;
+
+static reassembly_entry_t reassembly_table[REASSEMBLY_MAX_ENTRIES];
 
 static void log_with_timestamp(const char *fmt, ...) {
     time_t now = time(NULL);
@@ -264,7 +287,53 @@ uint32_t get_ip(int sock, const char *ifname) {
     return ipaddr->sin_addr.s_addr;
 }
 
-// checksum calculation for IP/ICMP
+static void reassembly_set_range(reassembly_entry_t *e, unsigned int start_byte, unsigned int end_byte) {
+    for (unsigned int i = start_byte / 8; i < (end_byte + 7) / 8 && i < sizeof(e->received) * 8; i++) {
+        e->received[i / 8] |= (1u << (i % 8));
+    }
+}
+
+static int reassembly_is_complete(reassembly_entry_t *e) {
+    if (e->total_len == 0 || e->ip_hdr_len == 0)
+        return 0;
+    unsigned int n_blocks = (e->total_len + 7) / 8;
+    for (unsigned int i = 0; i < n_blocks; i++) {
+        if (!(e->received[i / 8] & (1u << (i % 8))))
+            return 0;
+    }
+    return 1;
+}
+
+static reassembly_entry_t *reassembly_find_or_create(uint16_t id, uint32_t src, uint32_t dst) {
+    time_t now = time(NULL);
+    for (int i = 0; i < REASSEMBLY_MAX_ENTRIES; i++) {
+        if (reassembly_table[i].total_len != 0 || reassembly_table[i].ip_hdr_len != 0) {
+            if (reassembly_table[i].id == id && reassembly_table[i].src_ip == src && reassembly_table[i].dst_ip == dst) {
+                return &reassembly_table[i];
+            }
+            if (now - reassembly_table[i].created_at > REASSEMBLY_TIMEOUT_SEC) {
+                memset(&reassembly_table[i], 0, sizeof(reassembly_table[i]));
+            }
+        }
+    }
+    for (int i = 0; i < REASSEMBLY_MAX_ENTRIES; i++) {
+        if (reassembly_table[i].total_len == 0 && reassembly_table[i].ip_hdr_len == 0) {
+            memset(&reassembly_table[i], 0, sizeof(reassembly_table[i]));
+            reassembly_table[i].id = id;
+            reassembly_table[i].src_ip = src;
+            reassembly_table[i].dst_ip = dst;
+            reassembly_table[i].created_at = now;
+            return &reassembly_table[i];
+        }
+    }
+    return NULL;
+}
+
+static void reassembly_clear(reassembly_entry_t *e) {
+    e->total_len = 0;
+    e->ip_hdr_len = 0;
+}
+
 static uint16_t in_cksum(const void *buf, size_t len) {
     const uint16_t *p = (const uint16_t *)buf;
     uint32_t sum = 0;
@@ -387,7 +456,7 @@ static int send_icmp_echo_to_ip(int sock, const char *ifname, const uint8_t src_
     ip->tos = 0;
     ip->tot_len = htons(IP_HDR_LEN + ICMP_PKT_LEN);
     ip->id = htons(1);
-    ip->frag_off = 0;
+    ip->frag_off = htons(IP_DF);
     ip->ttl = 64;
     ip->protocol = IPPROTO_ICMP;
     ip->check = 0;
@@ -415,18 +484,94 @@ static int send_icmp_echo_to_ip(int sock, const char *ifname, const uint8_t src_
     return 0;
 }
 
-// receive ICMP echo reply from target IP
-// return: 1=success, 0=timeout, -1=error
-static int recv_icmp_echo_reply(int sock, uint32_t my_ip, int timeout_sec, uint16_t *out_seq, uint8_t *out_ttl) {
+static void send_icmp_frag_needed(int sock, const char *ifname, const uint8_t src_mac[6], const uint8_t gw_mac[6],
+    uint32_t my_ip, uint32_t orig_saddr, const uint8_t *orig_ip_pkt, size_t orig_len, uint16_t next_hop_mtu) {
+    size_t icmp_payload_len = 4 + 20 + 8;
+    if (orig_len < 28) orig_len = 28;
+    if (icmp_payload_len > orig_len + 4) icmp_payload_len = 4 + orig_len;
+
+    uint8_t frame[ETH_HDR_LEN + IP_HDR_LEN + 8 + 32];
+    memset(frame, 0, sizeof(frame));
+    struct ether_header *eth = (struct ether_header *)frame;
+    struct ip_header *ip = (struct ip_header *)(frame + ETH_HDR_LEN);
+    uint8_t *icmp = (uint8_t *)(frame + ETH_HDR_LEN + IP_HDR_LEN);
+
+    memcpy(eth->ether_dhost, gw_mac, 6);
+    memcpy(eth->ether_shost, src_mac, 6);
+    eth->ether_type = htons(ETH_P_IP);
+
+    ip->ihl_v = 0x45;
+    ip->tos = 0;
+    ip->tot_len = htons(IP_HDR_LEN + 8 + icmp_payload_len);
+    ip->id = htons(0);
+    ip->frag_off = 0;
+    ip->ttl = 64;
+    ip->protocol = IPPROTO_ICMP;
+    ip->check = 0;
+    ip->saddr = my_ip;
+    ip->daddr = orig_saddr;
+    ip->check = in_cksum(ip, IP_HDR_LEN);
+
+    icmp[0] = ICMP_DEST_UNREACH;
+    icmp[1] = ICMP_FRAG_NEEDED;
+    *(uint16_t *)(icmp + 2) = 0;
+    *(uint16_t *)(icmp + 4) = htons(next_hop_mtu);
+    memcpy(icmp + 8, orig_ip_pkt, orig_len > 28 ? 28 : (unsigned)orig_len);
+    *(uint16_t *)(icmp + 2) = in_cksum(icmp, 8 + icmp_payload_len);
+
+    struct sockaddr_ll addr = {0};
+    addr.sll_family = AF_PACKET;
+    addr.sll_ifindex = if_nametoindex(ifname);
+    addr.sll_halen = ETH_ALEN;
+    memcpy(addr.sll_addr, gw_mac, 6);
+    sendto(sock, frame, ETH_HDR_LEN + IP_HDR_LEN + 8 + icmp_payload_len, 0, (struct sockaddr *)&addr, sizeof(addr));
+}
+
+static int process_ip_packet(uint8_t *ip_buf, size_t ip_len, uint32_t my_ip, uint16_t *out_seq, uint8_t *out_ttl,
+    int sock, const char *iface, const uint8_t src_mac[6], const uint8_t gw_mac[6], size_t mtu) {
+    if (ip_len < IP_HDR_LEN + 8) return 0;
+    struct ip_header *ip = (struct ip_header *)ip_buf;
+    size_t ip_hdr_len = (ip->ihl_v & 0x0f) * 4;
+    if (ip_hdr_len < 20 || ip_len < ip_hdr_len + 8) return 0;
+    uint16_t tot_len = ntohs(ip->tot_len);
+    if (tot_len > ip_len) tot_len = (uint16_t)ip_len;
+    uint16_t frag_off = ntohs(ip->frag_off);
+
+    if (ip->protocol == IPPROTO_ICMP) {
+        uint8_t *icmp = ip_buf + ip_hdr_len;
+        if (icmp[0] == ICMP_DEST_UNREACH && icmp[1] == ICMP_FRAG_NEEDED && ip_len >= ip_hdr_len + 8) {
+            uint16_t need_mtu = ntohs(*(uint16_t *)(icmp + 4));
+            log_with_timestamp("Fragmentation needed (ICMP 3/4), next-hop MTU=%u", (unsigned)need_mtu);
+            return 0;
+        }
+        if (icmp[0] == ICMP_ECHO_REPLY && icmp[1] == 0 && ip->daddr == my_ip) {
+            if (out_seq) *out_seq = ntohs(*(uint16_t *)(icmp + 6));
+            if (out_ttl) *out_ttl = ip->ttl;
+            return 1;
+        }
+    }
+
+    if ((frag_off & IP_DF) && tot_len > mtu && iface && gw_mac && ip->protocol != IPPROTO_ICMP) {
+        log_with_timestamp("ICMP Fragmentation Needed sent to %s (packet len=%u > MTU %zu)",
+            inet_ntoa((struct in_addr){ .s_addr = ip->saddr }), (unsigned)tot_len, mtu);
+        send_icmp_frag_needed(sock, iface, src_mac, gw_mac, my_ip, ip->saddr, ip_buf, tot_len, (uint16_t)mtu);
+    }
+    return 0;
+}
+
+static int recv_icmp_echo_reply(int sock, uint32_t my_ip, int timeout_sec, uint16_t *out_seq, uint8_t *out_ttl, const char *iface, const uint8_t src_mac[6], const uint8_t gw_mac[6]) {
     uint8_t buf[ICMP_RECEIVE_BUFFER_SIZE] = {0};
     struct timeval tv = {
         .tv_sec = timeout_sec,
         .tv_usec = 0
     };
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+        perror("setsockopt SO_RCVTIMEO");
+    }
+    size_t mtu = IP_MTU_DEFAULT;
 
     while (1) {
-        ssize_t len = recv(sock, buf, ICMP_RECEIVE_BUFFER_SIZE, 0);
+        ssize_t len = recv(sock, buf, sizeof(buf), 0);
         if (len < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 return 0;
@@ -434,29 +579,68 @@ static int recv_icmp_echo_reply(int sock, uint32_t my_ip, int timeout_sec, uint1
             perror("recv(ICMP)");
             return -1;
         }
-        if ((size_t)len < ETH_HDR_LEN + IP_HDR_LEN + 8) {
-            continue;
-        }
-        struct ip_header *ip = (struct ip_header *)(buf + ETH_HDR_LEN);
-        if (ip->protocol != IPPROTO_ICMP) {
-            continue;
-        }
-        if (ip->daddr != my_ip) {
-            continue;
-        }
-        struct icmp_echo *icmp = (struct icmp_echo *)(buf + ETH_HDR_LEN + IP_HDR_LEN);
-        if (icmp->type != ICMP_ECHO_REPLY || icmp->code != 0) {
+        if ((size_t)len < ETH_HDR_LEN + IP_HDR_LEN) {
             continue;
         }
 
-        if (out_seq) {
-            *out_seq = ntohs(icmp->seq);
+        struct ip_header *ip = (struct ip_header *)(buf + ETH_HDR_LEN);
+        size_t ip_hdr_len = (ip->ihl_v & 0x0f) * 4;
+        if (ip_hdr_len < 20 || (size_t)len < ETH_HDR_LEN + ip_hdr_len) {
+            continue;
         }
-        if (out_ttl) {
-            *out_ttl = ip->ttl;
+
+        uint16_t tot_len = ntohs(ip->tot_len);
+        uint16_t frag_off = ntohs(ip->frag_off);
+        uint16_t offset_8 = frag_off & IP_OFFMASK;
+        int more_frag = (frag_off & IP_MF) != 0;
+        size_t payload_len = (size_t)(tot_len - ip_hdr_len);
+        uint8_t *ip_part = buf + ETH_HDR_LEN;
+
+        /* フラグメント: 再構築キューに追加 */
+        if (more_frag || offset_8 != 0) {
+            reassembly_entry_t *e = reassembly_find_or_create(ntohs(ip->id), ip->saddr, ip->daddr);
+            if (!e) {
+                continue;
+            }
+            if (e->ip_hdr_len == 0) {
+                e->ip_hdr_len = ip_hdr_len;
+            }
+            if (offset_8 == 0) {
+                memcpy(e->buf, ip_part, tot_len > REASSEMBLY_BUF_SIZE ? REASSEMBLY_BUF_SIZE : tot_len);
+                reassembly_set_range(e, 0, tot_len);
+            } else {
+                unsigned int hdr = e->ip_hdr_len;
+                unsigned int start = hdr + offset_8 * 8;
+                unsigned int end = hdr + (unsigned int)payload_len;
+                if (start < REASSEMBLY_BUF_SIZE) {
+                    size_t copy = end > REASSEMBLY_BUF_SIZE ? REASSEMBLY_BUF_SIZE - start : end - start;
+                    memcpy(e->buf + start, ip_part + ip_hdr_len, copy);
+                    reassembly_set_range(e, start, end);
+                }
+            }
+            if (!more_frag) {
+                e->total_len = e->ip_hdr_len + offset_8 * 8 + (unsigned int)payload_len;
+                if (e->total_len > REASSEMBLY_BUF_SIZE) {
+                    e->total_len = REASSEMBLY_BUF_SIZE;
+                }
+            }
+            if (e->total_len != 0 && reassembly_is_complete(e)) {
+                int ret = process_ip_packet(e->buf, e->total_len, my_ip, out_seq, out_ttl, sock, iface, src_mac, gw_mac, mtu);
+                reassembly_clear(e);
+                if (ret == 1) {
+                    return 1;
+                }
+            }
+            continue;
         }
-        return 1;
+
+        /* 単体パケット */
+        int ret = process_ip_packet(ip_part, (size_t)tot_len, my_ip, out_seq, out_ttl, sock, iface, src_mac, gw_mac, mtu);
+        if (ret == 1) {
+            return 1;
+        }
     }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -573,7 +757,7 @@ int main(int argc, char **argv) {
 
         uint16_t rseq = 0;
         uint8_t ttl = 0;
-        int ret = recv_icmp_echo_reply(pkt_sock, my_ip, ICMP_ECHO_RECV_TIMEOUT_SEC, &rseq, &ttl);
+        int ret = recv_icmp_echo_reply(pkt_sock, my_ip, ICMP_ECHO_RECV_TIMEOUT_SEC, &rseq, &ttl, iface, mac, gw_mac);
         gettimeofday(&t1, NULL);
 
         double rtt_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_usec - t0.tv_usec) / 1000.0;
