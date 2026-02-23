@@ -19,6 +19,8 @@
 
 #define ARP_TABLE_SIZE 64
 #define ARP_RECEIVE_TIMEOUT 10
+#define ARP_ENTRY_AGING_SEC   120
+#define ARP_ENTRY_TIMEOUT_SEC 300
 #define NETLINK_RT_RESPONSE_BUFFER_SIZE 8192
 
 struct arp_packet {
@@ -83,28 +85,6 @@ struct icmp_echo {
 
 #define ICMP_RECEIVE_BUFFER_SIZE 1500 // Maximum Ethernet frame size (MTU Maximum Transmission Unit)
 
-void arp_add(arp_table *t, uint32_t ip, uint8_t mac[6]) {
-    for (int i = 0; i < ARP_TABLE_SIZE; i++) {
-        if (!t->entries[i].valid) {
-            t->entries[i].ip = ip;
-            memcpy(t->entries[i].mac, mac, 6);
-            t->entries[i].created_at = time(NULL);
-            t->entries[i].valid = 1;
-            return;
-        }
-    }
-}
-
-static int arp_lookup(arp_table *t, uint32_t ip, uint8_t mac[6]) {
-    for (int i = 0; i < ARP_TABLE_SIZE; i++) {
-        if (t->entries[i].valid && t->entries[i].ip == ip) {
-            memcpy(mac, t->entries[i].mac, 6);
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static void log_with_timestamp(const char *fmt, ...) {
     time_t now = time(NULL);
     struct tm *t = localtime(&now);
@@ -116,6 +96,61 @@ static void log_with_timestamp(const char *fmt, ...) {
     vprintf(fmt, ap);
     va_end(ap);
     printf("\n");
+}
+
+void arp_add(arp_table *t, uint32_t ip, uint8_t mac[6]) {
+    time_t now = time(NULL);
+
+    for (int i = 0; i < ARP_TABLE_SIZE; i++) {
+        if (!t->entries[i].valid) {
+            continue;
+        }
+        if (t->entries[i].ip != ip) {
+            continue;
+        }
+        if (memcmp(t->entries[i].mac, mac, 6) != 0) {
+            log_with_timestamp("ARP conflict: %s MAC changed to %02x:%02x:%02x:%02x:%02x:%02x",
+                inet_ntoa((struct in_addr){ .s_addr = ip }),
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        }
+        memcpy(t->entries[i].mac, mac, 6);
+        t->entries[i].created_at = now;
+        return;
+    }
+
+    for (int i = 0; i < ARP_TABLE_SIZE; i++) {
+        if (!t->entries[i].valid) {
+            t->entries[i].ip = ip;
+            memcpy(t->entries[i].mac, mac, 6);
+            t->entries[i].created_at = now;
+            t->entries[i].valid = 1;
+            return;
+        }
+    }
+}
+
+static int arp_lookup(arp_table *t, uint32_t ip, uint8_t mac[6]) {
+    time_t now = time(NULL);
+
+    for (int i = 0; i < ARP_TABLE_SIZE; i++) {
+        if (!t->entries[i].valid || t->entries[i].ip != ip)
+            continue;
+
+        time_t age = now - t->entries[i].created_at;
+
+        if (age > ARP_ENTRY_TIMEOUT_SEC) {
+            t->entries[i].valid = 0;
+            return 0;
+        }
+        if (age > ARP_ENTRY_AGING_SEC) {
+            t->entries[i].valid = 0;
+            return 0;
+        }
+
+        memcpy(mac, t->entries[i].mac, 6);
+        return 1;
+    }
+    return 0;
 }
 
 /**
@@ -476,10 +511,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    // send ICMP echo request to target IP
     uint8_t gw_mac[6] = {0};
     if (!arp_lookup(&table, target_ip, gw_mac)) {
-        fprintf(stderr, "Gateway MAC not in ARP table\n");
+        fprintf(stderr, "Gateway MAC not in ARP table after initial ARP\n");
         close(sock);
         return 1;
     }
@@ -514,6 +548,23 @@ int main(int argc, char **argv) {
         struct timeval t0, t1;
         gettimeofday(&t0, NULL);
 
+        if (!arp_lookup(&table, target_ip, gw_mac)) {
+            log_with_timestamp("Re-ARP for gateway (stale or missing)");
+            if (send_arp_request(sock, iface, mac, my_ip, target_ip) != 0) {
+                perror("send_arp_request(re-ARP)");
+                break;
+            }
+            if (receive_arp(sock, &table, target_ip) != 0) {
+                log_with_timestamp("Re-ARP timeout for gateway, skipping seq %u", (unsigned)seq);
+                seq++;
+                goto wait_one_sec;
+            }
+            if (!arp_lookup(&table, target_ip, gw_mac)) {
+                log_with_timestamp("Gateway MAC not in table after re-ARP");
+                break;
+            }
+        }
+
         if (send_icmp_echo_to_ip(pkt_sock, iface, mac, gw_mac, my_ip, dst_ip, seq) != 0) {
             fprintf(stderr, "send error\n");
             break;
@@ -534,7 +585,7 @@ int main(int argc, char **argv) {
             log_with_timestamp("Request timeout for seq %u", (unsigned)seq);
         }
 
-        // wait for 1 second before sending the next packet
+wait_one_sec:
         while (ping_running) {
             struct timeval t2;
             gettimeofday(&t2, NULL);
